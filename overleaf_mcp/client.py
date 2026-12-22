@@ -497,5 +497,18 @@ class OverleafClient:
     def find_project(self, name: str = "") -> str:
         return browser.find_project(name, self._allowed_projects())
 
+    def create_project(self, name: str, copy_from: str | None = None) -> str:
+        if self._allowed_projects():
+            raise ValueError(
+                "OVERLEAF_ALLOWED_PROJECTS keeps this server to the projects it names, so it "
+                "can't create one."
+            )
+        return browser.create_project(
+            name, self._resolve_project_id(copy_from) if copy_from else None
+        )
+
+    def label_version(self, label: str, project_id: str | None = None) -> str:
+        return browser.label_version(self._resolve_project_id(project_id), label)
+
     def compile_project(self, project_id: str | None = None) -> str:
         return browser.compile_project(self._resolve_project_id(project_id))

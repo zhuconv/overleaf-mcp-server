@@ -40,6 +40,7 @@ WRITE = ToolAnnotations(
     openWorldHint=True,
 )
 EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+ADD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
 SYNC = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=False,
@@ -125,6 +126,33 @@ async def find_project(name: str = "") -> str:
     changed last. Needs the Zen browser open on this computer and signed in to Overleaf.
     """
     return await _run(get_client().find_project, name)
+
+
+@tool(ADD)
+async def create_project(
+    name: str,
+    copy_from: Annotated[
+        str | None,
+        Field(description="A project_id to copy all files from, such as a conference template's."),
+    ] = None,
+) -> str:
+    """Create an Overleaf project and get its project_id, unless one with this name exists.
+
+    Without copy_from it holds a short main.tex. To rewrite an existing paper, don't create a copy:
+    label its version and work in place. Needs the Zen browser open on this computer and signed in
+    to Overleaf.
+    """
+    return await _run(get_client().create_project, name, copy_from)
+
+
+@tool(ADD)
+async def label_version(label: str, project_id: ProjectId = None) -> str:
+    """Label the project's current version in its Overleaf history, to find it or go back to it.
+
+    Worth doing before a large rewrite, and after it. Needs the Zen browser open on this computer
+    and signed in to Overleaf.
+    """
+    return await _run(get_client().label_version, label, project_id)
 
 
 @tool(READ_ONLY)

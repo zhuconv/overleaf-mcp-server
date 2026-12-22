@@ -1,4 +1,4 @@
-"""Find and compile projects, which Overleaf's Git access can't do.
+"""Find, create, compile and label projects, which Overleaf's Git access can't do.
 
 Overleaf has no public API for these. Each call runs one short script with the zenius CLI
 (https://github.com/zhuconv/zenius): in the user's own Zen browser, signed in to Overleaf, it opens
@@ -7,6 +7,7 @@ a background tab, sends the requests Overleaf's web pages send, and closes the t
 
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -42,8 +43,35 @@ try {
       body: JSON.stringify(body),
       timeout,
     });
-    if (!res.ok) throw new Error(`Overleaf answered ${res.status} to ${path}`);
+    if (!res.ok) {
+      const why = res.body.trimStart().startsWith("<") ? "" : `: ${res.body.slice(0, 300)}`;
+      throw new Error(`Overleaf answered ${res.status} to ${path}${why}`);
+    }
     return JSON.parse(res.body);
+  };
+  const dashboard = async () => {
+    const home = await get("/project");
+    if (new URL(home.url).pathname.startsWith("/login")) {
+      throw new Error("Zen isn't signed in to Overleaf. Ask the user to sign in there.");
+    }
+    if (!home.ok) throw new Error(`Overleaf answered ${home.status} for the project list`);
+    const csrf = await meta(home.body, "ol-csrfToken");
+    // Overleaf leaves the list out of the page when it takes too long to gather.
+    const { projects } =
+      JSON.parse((await meta(home.body, "ol-prefetchedProjectsBlob")) || "null") ??
+      (await post("/api/project", csrf, {}, 60000));
+    return { csrf, projects: projects.filter((p) => !p.trashed) };
+  };
+  // A project's own page, for the token its requests need. Says so when it can't be opened.
+  const projectToken = async (id) => {
+    const editor = await get(`/project/${id}`);
+    if (!editor.ok) {
+      throw new Error(
+        `Overleaf answered ${editor.status} for this project: there is no such project, the ` +
+          "account signed in in Zen can't open it, or Zen isn't signed in to Overleaf",
+      );
+    }
+    return meta(editor.body, "ol-csrfToken");
   };
   const done = (result) => console.log(input.marker + JSON.stringify(result));
 """
@@ -55,33 +83,53 @@ _CLOSE = """
 """
 
 _FIND = """
-  const home = await get("/project");
-  if (new URL(home.url).pathname.startsWith("/login")) {
-    throw new Error("Zen isn't signed in to Overleaf. Ask the user to sign in there.");
-  }
-  if (!home.ok) throw new Error(`Overleaf answered ${home.status} for the project list`);
-  // Overleaf leaves the list out of the page when it takes too long to gather.
-  const { projects } =
-    JSON.parse((await meta(home.body, "ol-prefetchedProjectsBlob")) || "null") ??
-    (await post("/api/project", await meta(home.body, "ol-csrfToken"), {}, 60000));
+  const { projects } = await dashboard();
   done(
-    projects
-      .filter((p) => !p.trashed)
-      .map(({ id, name, accessLevel, lastUpdated, archived }) => ({
-        id, name, accessLevel, lastUpdated, archived,
-      })),
+    projects.map(({ id, name, accessLevel, lastUpdated, archived }) => ({
+      id, name, accessLevel, lastUpdated, archived,
+    })),
   );
 """
 
-_COMPILE = """
-  const editor = await get(`/project/${input.project}`);
-  if (!editor.ok) {
+_CREATE = """
+  const { csrf, projects } = await dashboard();
+  const same = projects.find((p) => p.name === input.name);
+  if (same) {
     throw new Error(
-      `Overleaf answered ${editor.status} for this project: there is no such project, the ` +
-        "account signed in in Zen can't open it, or Zen isn't signed in to Overleaf",
+      `Not created: there is already a project named "${same.name}", ${same.id}. Work in that ` +
+        "one, or choose another name",
     );
   }
-  const csrf = await meta(editor.body, "ol-csrfToken");
+  const made = input.source
+    ? await post(`/project/${input.source}/clone`, csrf, { projectName: input.name }, 180000)
+    : await post("/project/new", csrf, { projectName: input.name, template: "none" }, 60000);
+  done(made.project_id);
+"""
+
+_LABEL = """
+  const csrf = await projectToken(input.project);
+  const read = async (path) => {
+    const res = await get(`/project/${input.project}/${path}`);
+    if (!res.ok) throw new Error(`Overleaf answered ${res.status} for the project's history`);
+    return JSON.parse(res.body);
+  };
+  const version = (await read("updates?min_count=1")).updates?.[0]?.toV;
+  if (version === undefined) throw new Error("this project has no history yet");
+  const same = (await read("labels")).find((l) => l.comment === input.label);
+  if (same && same.version !== version) {
+    throw new Error(
+      `Not labelled: "${input.label}" already marks version ${same.version}, and the project is ` +
+        `at version ${version} now. Choose another label`,
+    );
+  }
+  if (!same) {
+    await post(`/project/${input.project}/labels`, csrf, { comment: input.label, version }, 60000);
+  }
+  done(version);
+"""
+
+_COMPILE = """
+  const csrf = await projectToken(input.project);
   const compile = () =>
     post(
       `/project/${input.project}/compile`,
@@ -109,11 +157,13 @@ _COMPILE = """
     status: result.status,
     log: await read("output.log"),
     bibliography: await read("output.blg"),
+    // Its first line is "PWD /compile/<the main file's folder>".
+    folder: (await read("output.fls")).split("\\n", 1)[0].replace(/^PWD \\/compile\\/?/, ""),
   });
 """
 
 
-def _run_script(body: str, **values: str) -> Any:
+def _run_script(body: str, **values: str | None) -> Any:
     command = shutil.which("zenius") or os.path.expanduser("~/.local/bin/zenius")
     if not os.path.isfile(command):
         raise RuntimeError(
@@ -174,16 +224,40 @@ def find_project(name: str, allowed: set[str]) -> str:
     return listed
 
 
+def create_project(name: str, copy_from: str | None) -> str:
+    """Create a project, blank or as a copy, unless one with this name exists."""
+    name = name.strip()
+    if not name:
+        raise ValueError("name must not be empty.")
+    project_id = _run_script(_CREATE, title="Create Overleaf project", name=name, source=copy_from)
+    return (
+        f"Created '{name}' with project_id {project_id}, at "
+        f"https://www.overleaf.com/project/{project_id}"
+    )
+
+
+def label_version(project_id: str, label: str) -> str:
+    """Label a project's current version in its history."""
+    label = label.strip()
+    if not label:
+        raise ValueError("label must not be empty.")
+    version = _run_script(_LABEL, title="Label Overleaf version", project=project_id, label=label)
+    return f"Version {version}, the current one, is labelled '{label}'."
+
+
 def compile_project(project_id: str) -> str:
     """Compile a project on Overleaf and describe the outcome."""
     result = _run_script(_COMPILE, title="Compile on Overleaf", project=project_id)
-    return describe_compile(result["status"], result["log"], result["bibliography"])
+    return describe_compile(**result)
 
 
-def describe_compile(status: str, log: str, bibliography: str = "") -> str:
-    """Sum up a compile: whether there is a PDF, then the errors and the warnings."""
-    errors, warnings = _read_log(log)
-    errors += _read_bibliography_log(bibliography)
+def describe_compile(status: str, log: str, bibliography: str = "", folder: str = "") -> str:
+    """Sum up a compile: whether there is a PDF, then the errors and the warnings.
+
+    folder is the main file's. LaTeX names files from there; we name them from the project's root.
+    """
+    errors, warnings = _read_log(log, folder)
+    errors += _read_bibliography_log(bibliography, folder)
     pages = re.search(r"^Output written on .*\((\d+) pages?", log, re.MULTILINE)
     if status == "success" and pages:
         summary = f"Overleaf made a PDF of {pages[1]} page{'' if pages[1] == '1' else 's'}."
@@ -210,7 +284,13 @@ def _listed(title: str, items: list[str], limit: int) -> list[str]:
     return lines
 
 
-def _read_log(log: str) -> tuple[list[str], list[str]]:
+def _from_root(path: str, folder: str) -> str:
+    if path.startswith("/compile/"):
+        return path.removeprefix("/compile/")
+    return path if path.startswith("/") else posixpath.normpath(posixpath.join(folder, path))
+
+
+def _read_log(log: str, folder: str) -> tuple[list[str], list[str]]:
     """Read the errors and warnings from a LaTeX log, each with its file and line.
 
     TeX prints "(path" when it opens a file and ")" when it closes it, so the last file still open
@@ -225,10 +305,10 @@ def _read_log(log: str) -> tuple[list[str], list[str]]:
     while index < len(lines):
         line = lines[index]
         index += 1
-        file = open_files[-1].removeprefix("./") if open_files else ""
+        file = _from_root(open_files[-1], folder) if open_files else ""
         # "! message", or "file:line: message" when the project asks TeX for that form.
         if error := re.match(r"(?:!|(\S+\.\w+):(\d+):) +(.+)", line):
-            place = f"{error[1].removeprefix('./')}:{error[2]}" if error[1] else file
+            place = f"{_from_root(error[1], folder)}:{error[2]}" if error[1] else file
             message = error[3]
             # The source line follows as "l.<number> <text up to the error>".
             for offset, later in enumerate(lines[index : index + 40]):
@@ -277,11 +357,11 @@ def _next_blank(lines: list[str], index: int) -> int:
     return index
 
 
-def _read_bibliography_log(log: str) -> list[str]:
+def _read_bibliography_log(log: str, folder: str) -> list[str]:
     """Read the errors BibTeX and Biber found in .bib files; LaTeX's own log omits them."""
     errors = re.findall(r"^.*\bERROR - (.*)$", log, re.MULTILINE)
     for text, line, file in re.findall(
         r"^(?:(.+)\n?)?---line (\d+) of file (\S+)", log, re.MULTILINE
     ):
-        errors.append(f"{file}:{line}: {text.strip()}")
+        errors.append(f"{_from_root(file, folder)}:{line}: {text.strip()}")
     return errors

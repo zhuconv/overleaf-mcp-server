@@ -35,6 +35,8 @@ class TestStdioSmoke(unittest.IsolatedAsyncioTestCase):
                 "edit_file",
                 "sync_project",
                 "find_project",
+                "create_project",
+                "label_version",
                 "compile_project",
             },
         )

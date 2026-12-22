@@ -14,13 +14,14 @@ A fork of [YounesBensafia/overleaf-mcp-server](https://github.com/YounesBensafia
 (the PyPI package and the registry entry above are the original) for agents that write papers
 together with people:
 
-- **Find and compile projects.** `find_project` turns a project's name into its ID, and
-  `compile_project` compiles on Overleaf and lists the errors and warnings with file and line.
-  Overleaf's Git access has neither, so these two use your signed-in
+- **Find, create, label and compile projects.** `find_project` turns a project's name into its ID,
+  `create_project` starts a new one or copies a template, `label_version` marks a version in the
+  history, and `compile_project` compiles on Overleaf and lists the errors and warnings with file
+  and line. Overleaf's Git access has none of this, so these four use your signed-in
   [Zen](https://zen-browser.app) browser through the [zenius](https://github.com/zhuconv/zenius) CLI.
   The other tools work without them.
 - **Nobody's edits get lost.** `write_file` refuses to overwrite a file that changed on Overleaf
-  since the agent last read it.
+  since the agent last read it. Comments and tracked changes stay on the text a write leaves alone.
 - **The local clone is a working folder.** A sync never deletes or overwrites work in it that isn't
   on Overleaf, so agents can add figures there and push them with Git, or build the paper.
 - **No default project needed.** Leave `PROJECT_ID` out, and every call has to name its project.
@@ -135,6 +136,8 @@ longer than an MCP client's individual tool request timeout.
 | `edit_file` | Replace one exact text match, commit, and push to Overleaf |
 | `sync_project` | Bring the local clone up to date and return its path |
 | `find_project` | Find projects by name and get their IDs (needs zenius) |
+| `create_project` | Create a blank project, or a copy of one; refuses when the name is taken (needs zenius) |
+| `label_version` | Label the current version in the project's history (needs zenius) |
 | `compile_project` | Compile on Overleaf and list the errors and warnings (needs zenius) |
 
 `read_file` accepts optional zero-based `offset` and bounded `limit` line
@@ -169,7 +172,7 @@ Add to `~/.config/Claude/claude_desktop_config.json`:
   - Read the file again and redo the change, or change only your part with `edit_file`.
 - **"The local clone has work that isn't on Overleaf":**
   - Commit and push that work in the clone the message names, or undo it there.
-- **`find_project` or `compile_project` fails:**
+- **`find_project`, `create_project`, `label_version` or `compile_project` fails:**
   - Install [zenius](https://github.com/zhuconv/zenius), open Zen, and sign in to Overleaf there.
     `zenius doctor` finds other problems.
 - **Server not starting:**

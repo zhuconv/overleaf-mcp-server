@@ -125,6 +125,50 @@ class TestFindProject(unittest.TestCase):
         run_script.assert_not_called()
 
 
+class TestCreateAndLabel(unittest.TestCase):
+    def setUp(self):
+        self.run_script = self.enterContext(patch.object(browser, "_run_script"))
+        with TemporaryDirectory() as folder:
+            self.client = OverleafClient(repo_dir=folder, token="t", default_project_id="")
+
+    def test_create_gives_the_id_and_the_link(self):
+        self.run_script.return_value = PROJECT_ID
+        self.assertEqual(
+            self.client.create_project(" New paper "),
+            f"Created 'New paper' with project_id {PROJECT_ID}, at "
+            f"https://www.overleaf.com/project/{PROJECT_ID}",
+        )
+        values = self.run_script.call_args.kwargs
+        self.assertEqual((values["name"], values["source"]), ("New paper", None))
+
+    def test_create_can_copy_a_project(self):
+        self.client.create_project("New paper", "b" * 24)
+        self.assertEqual(self.run_script.call_args.kwargs["source"], "b" * 24)
+
+    def test_create_stays_out_of_an_allowlist(self):
+        with (
+            patch.object(config, "OVERLEAF_ALLOWED_PROJECTS", PROJECT_ID),
+            self.assertRaisesRegex(ValueError, "can't create one"),
+        ):
+            self.client.create_project("New paper")
+        self.run_script.assert_not_called()
+
+    def test_label_names_the_version(self):
+        self.run_script.return_value = 31
+        self.assertEqual(
+            self.client.label_version("after rewrite ", PROJECT_ID),
+            "Version 31, the current one, is labelled 'after rewrite'.",
+        )
+        self.assertEqual(self.run_script.call_args.kwargs["label"], "after rewrite")
+
+    def test_empty_names_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "name must not be empty"):
+            self.client.create_project(" ")
+        with self.assertRaisesRegex(ValueError, "label must not be empty"):
+            self.client.label_version("", PROJECT_ID)
+        self.run_script.assert_not_called()
+
+
 # Cut from real logs.
 FAILED = r"""This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026)
 **main.tex
@@ -208,6 +252,20 @@ class TestDescribeCompile(unittest.TestCase):
                 "- main.tex:7: Token not allowed in a PDF string (Unicode): removing `math shift'",
             ],
         )
+
+    def test_files_are_named_from_the_projects_root(self):
+        log = (
+            "(./main.tex (../body/intro.tex\n"
+            "! Undefined control sequence.\nl.2 An \\oops\n here\n)\n"
+            "(/compile/output.bbl\nLaTeX Warning: Empty bibliography on input line 3.\n)\n"
+            "! Undefined control sequence.\nl.9 \\oops\n"
+        )
+        blg = "Repeated entry---line 5 of file refs.bib\n"
+        lines = browser.describe_compile("failure", log, blg, "iclr2026").splitlines()
+        self.assertIn(r"- body/intro.tex:2: Undefined control sequence. At: An \oops", lines)
+        self.assertIn(r"- iclr2026/main.tex:9: Undefined control sequence. At: \oops", lines)
+        self.assertIn("- iclr2026/refs.bib:5: Repeated entry", lines)
+        self.assertIn("- output.bbl:3: Empty bibliography", lines)
 
     def test_a_clean_compile(self):
         log = "(./main.tex [1] )\nOutput written on output.pdf (15 pages, 366919 bytes)."
