@@ -43,7 +43,15 @@ class TestStdioSmoke(unittest.TestCase):
         tool_names = {tool["name"] for tool in tools_response["result"]["tools"]}
         self.assertEqual(
             tool_names,
-            {"list_files", "read_file", "write_file", "edit_file", "sync_project"},
+            {
+                "list_files",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "sync_project",
+                "find_project",
+                "compile_project",
+            },
         )
 
 

@@ -1,5 +1,7 @@
 import base64
+import hashlib
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -7,17 +9,20 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from pathlib import Path
 from typing import Any
 
 import git
 from filelock import FileLock, Timeout
 
+from . import browser
 from .config import config
 from .constants import IDENTITY, MAX_READ_BYTES, MAX_READ_LINES, MAX_WRITE_BYTES
 
 GIT_NET_TIMEOUT = 60
 GIT_CLONE_TIMEOUT = 600
 PROJECT_LOCK_TIMEOUT = 120
+FETCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
 
 
 class OverleafClient:
@@ -48,6 +53,8 @@ class OverleafClient:
         self._project_locks: dict[str, threading.Lock] = {}
         self._locks_lock = threading.Lock()
         self._last_sync: dict[str, float] = {}
+        # What this process last read or wrote of each file, as (project, path) -> digest.
+        self._seen: dict[tuple[str, str], str | None] = {}
 
     def _get_thread_lock(self, project_id: str) -> threading.Lock:
         with self._locks_lock:
@@ -56,16 +63,23 @@ class OverleafClient:
     def _resolve_project_id(self, project_id: str | None) -> str:
         resolved = self._default_project_id if project_id is None else project_id
         if not resolved:
-            raise ValueError("project_id is required")
+            raise ValueError(
+                "project_id is required: the ID in the project's URL, overleaf.com/project/<id>. "
+                "find_project looks it up by name."
+            )
         if not config.PROJECT_ID_RE.fullmatch(resolved):
             raise ValueError("Invalid project_id (expected 24 hex characters).")
-        configured_projects = {
-            item.strip() for item in config.OVERLEAF_ALLOWED_PROJECTS.split(",") if item.strip()
-        }
-        allowed_projects = configured_projects or {self._default_project_id}
-        if resolved not in allowed_projects:
+        allowed_projects = self._allowed_projects()
+        if allowed_projects and resolved not in allowed_projects:
             raise ValueError(f"Project '{resolved}' is not in the allowed project list.")
         return resolved
+
+    @staticmethod
+    def _allowed_projects() -> set[str]:
+        """The projects OVERLEAF_ALLOWED_PROJECTS names; empty means any the token can open."""
+        return {
+            item.strip() for item in config.OVERLEAF_ALLOWED_PROJECTS.split(",") if item.strip()
+        }
 
     def _project_path(self, project_id: str) -> str:
         return os.path.join(self.repo_dir, project_id)
@@ -129,7 +143,8 @@ class OverleafClient:
             text = text.replace(self._token, "***")
             cred = base64.b64encode(f"git:{self._token}".encode()).decode()
             text = text.replace(cred, "***")
-        return text
+        # Clones made by older versions keep a token in their remote's URL, maybe another one.
+        return re.sub(r"(?<=://)[^/@\s]+@", "***@", text)
 
     @contextmanager
     def _scrubbed(self) -> Iterator[None]:
@@ -171,13 +186,18 @@ class OverleafClient:
                 os.remove(tmp)
             raise
 
-    def _sync_unlocked(self, project_id: str, force: bool, _recovered: bool = False) -> str:
+    def _sync_unlocked(self, project_id: str, force: bool) -> str:
+        """Clone the project, or bring its clone up to date, and return the clone's path.
+
+        The clone is also a working folder: agents add figures there and push them with Git, and
+        LaTeX builds there. So this never deletes or overwrites anything that isn't on Overleaf.
+        """
         path = self._project_path(project_id)
         env = self._git_env()
 
-        if not os.path.isdir(os.path.join(path, ".git")):
+        if not self._is_clone(path):
             if os.path.exists(path):
-                self._remove_cache(path)
+                os.rename(path, f"{path}.broken-{int(time.time())}")
             try:
                 with (
                     self._scrubbed(),
@@ -193,7 +213,7 @@ class OverleafClient:
                     repo.git.config(
                         "--replace-all",
                         "remote.origin.fetch",
-                        "+refs/heads/*:refs/remotes/origin/*",
+                        FETCH_REFSPEC,
                     )
                     with suppress(git.GitCommandError):
                         repo.git.remote("set-head", "origin", "--auto")
@@ -205,27 +225,30 @@ class OverleafClient:
             age = time.monotonic() - self._last_sync.get(project_id, float("-inf"))
             if not force and age < self._sync_ttl:
                 return path
-            try:
-                with git.Repo(path) as repo, self._scrubbed(), repo.git.custom_environment(**env):
-                    repo.git.fetch("origin", kill_after_timeout=GIT_NET_TIMEOUT)
-                    branch = self._branch(repo)
-                    repo.git.reset("--hard", f"origin/{branch}")
-                    repo.git.clean("-fd")
-            except (git.InvalidGitRepositoryError, git.NoSuchPathError):
-                if _recovered:
+            with git.Repo(path) as repo, self._scrubbed(), repo.git.custom_environment(**env):
+                # Older versions of this server set clones to fetch over their own branch.
+                repo.git.config("--replace-all", "remote.origin.fetch", FETCH_REFSPEC)
+                repo.git.fetch("origin", kill_after_timeout=GIT_NET_TIMEOUT)
+                branch = self._branch(repo)
+                try:
+                    repo.git.merge("--ff-only", f"origin/{branch}")
+                except git.GitCommandError as e:
                     raise RuntimeError(
-                        f"Failed to recover corrupted Overleaf cache at '{path}'."
+                        f"The local clone at '{path}' has work that isn't on Overleaf and clashes "
+                        "with Overleaf's version. Nothing was changed. Commit and push that work "
+                        f"there, or undo it, then try again. {self.scrub(str(e))}"
                     ) from None
-                self._remove_cache(path)
-                return self._sync_unlocked(project_id, force=True, _recovered=True)
-            except RuntimeError as exc:
-                if str(exc).startswith("Remote branch") or _recovered:
-                    raise
-                self._remove_cache(path)
-                return self._sync_unlocked(project_id, force=True, _recovered=True)
 
         self._last_sync[project_id] = time.monotonic()
         return path
+
+    @staticmethod
+    def _is_clone(path: str) -> bool:
+        try:
+            git.Repo(path).close()
+        except (git.InvalidGitRepositoryError, git.NoSuchPathError):
+            return False
+        return True
 
     @staticmethod
     def _remove_cache(path: str) -> None:
@@ -281,6 +304,7 @@ class OverleafClient:
         with self._project_lock(pid):
             root = self._sync_unlocked(pid, force=False)
             full, rel = self._safe_path(root, file_path)
+            self._seen[pid, rel] = self._digest(full)
             if not os.path.isfile(full):
                 raise FileNotFoundError(f"File '{file_path}' not found.")
             try:
@@ -313,16 +337,63 @@ class OverleafClient:
             except UnicodeDecodeError:
                 raise ValueError(f"'{rel}' is not a UTF-8 text file.") from None
 
+    @staticmethod
+    def _digest(full_path: str) -> str | None:
+        """Identify a file's content; None when there is no such file."""
+        if not os.path.isfile(full_path):
+            return None
+        with open(full_path, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+
+    def _refuse_unseen_change(self, pid: str, rel: str, current: str | None) -> None:
+        """Stop a whole-file write that would drop text its writer hasn't seen."""
+        key = (pid, rel)
+        if key not in self._seen:
+            if current is not None:
+                raise RuntimeError(
+                    f"Not written: '{rel}' already exists and you haven't read it. Read it "
+                    "first, or change part of it with edit_file."
+                )
+        elif current is None and self._seen[key] is not None:
+            self._seen[key] = None
+            raise RuntimeError(
+                f"Not written: '{rel}' was deleted or renamed on Overleaf since you read it. "
+                "Check list_files. To create it again, repeat this call."
+            )
+        elif current != self._seen[key]:
+            raise RuntimeError(
+                f"Not written: '{rel}' changed on Overleaf since you last read it. Read it again "
+                "and keep those changes, or change only your part with edit_file."
+            )
+
     def _write_synced_file(self, pid: str, root: str, full: str, git_rel: str, data: bytes) -> str:
-        self._atomic_write(full, data)
         repo = git.Repo(root)
         with self._scrubbed(), repo.git.custom_environment(**self._git_env()):
-            if not repo.git.status("--porcelain", "--", git_rel).strip():
-                return f"No changes: '{git_rel}' already has this content."
-
-            repo.git.add("--", git_rel)
-            repo.git.commit("-m", f"Update {git_rel} via Overleaf MCP")
             branch = self._branch(repo)
+            base = repo.head.commit.hexsha
+            old = Path(full).read_bytes() if os.path.isfile(full) else None
+            self._atomic_write(full, data)
+            try:
+                # --force: a file that .gitignore covers would otherwise pass as unchanged.
+                repo.git.add("--force", "--", git_rel)
+                changed = bool(repo.git.status("--porcelain", "--", git_rel).strip())
+                if changed:
+                    # Only this file: others may be staged in the clone for a push of their own.
+                    repo.git.commit("-m", f"Update {git_rel} via Overleaf MCP", "--", git_rel)
+            except git.GitCommandError:
+                # Such as another Git command at work in this clone. Left in place, the new text
+                # would read as if it were on Overleaf.
+                if old is None:
+                    os.remove(full)
+                else:
+                    self._atomic_write(full, old)
+                with suppress(git.GitCommandError):
+                    repo.git.reset("-q", "--", git_rel)
+                raise
+            if not changed and not int(
+                repo.git.rev_list("--count", f"origin/{branch}..HEAD", "--", git_rel)
+            ):
+                return f"No changes: '{git_rel}' already has this content."
             try:
                 repo.git.push(
                     "origin",
@@ -332,21 +403,29 @@ class OverleafClient:
             except git.GitCommandError as e:
                 msg = self.scrub(str(e))
                 self._last_sync.pop(pid, None)
+
+                def take_back() -> None:
+                    # This commit alone; reset --keep trusts the index's file times.
+                    repo.git.update_index("-q", "--refresh")
+                    repo.git.reset("--keep", base)
+
                 try:
                     repo.git.fetch("origin", kill_after_timeout=GIT_NET_TIMEOUT)
                     ahead = int(repo.git.rev_list("--count", f"origin/{branch}..HEAD"))
                     behind = int(repo.git.rev_list("--count", f"HEAD..origin/{branch}"))
                 except (git.GitCommandError, ValueError):
+                    take_back()  # if it did land, the next sync brings it back
                     raise RuntimeError(
                         "Push result unknown; re-read the file before retrying. " + msg
                     ) from None
 
                 if ahead == 0:
                     return f"Pushed '{git_rel}' (confirmed after error)."
-                repo.git.reset("--hard", f"origin/{branch}")
+                take_back()
                 if behind:
                     raise RuntimeError(
-                        "Push rejected: the remote changed. Re-read and retry. " + msg
+                        "Push rejected: the project changed on Overleaf at that moment. Nothing "
+                        "was written; read the file again and retry. " + msg
                     ) from None
                 raise RuntimeError("Push failed; your change was discarded. " + msg) from None
             sha = repo.head.commit.hexsha[:8]
@@ -362,6 +441,9 @@ class OverleafClient:
             root = self._sync_unlocked(pid, force=True)
             full, rel = self._safe_path(root, file_path)
             git_rel = rel.replace(os.sep, "/")
+            current, new = self._digest(full), hashlib.sha256(data).hexdigest()
+            if current != new:
+                self._refuse_unseen_change(pid, rel, current)
             if os.path.isfile(full):
                 try:
                     with open(full, "rb") as existing:
@@ -370,7 +452,9 @@ class OverleafClient:
                         raise ValueError(f"'{git_rel}' is not a UTF-8 text file.")
                 except UnicodeDecodeError:
                     raise ValueError(f"'{git_rel}' is not a UTF-8 text file.") from None
-            return self._write_synced_file(pid, root, full, git_rel, data)
+            result = self._write_synced_file(pid, root, full, git_rel, data)
+            self._seen[pid, rel] = new
+            return result
 
     def edit_file(
         self,
@@ -403,4 +487,15 @@ class OverleafClient:
             data = current.replace(old_text, new_text, 1).encode("utf-8")
             if len(data) > MAX_WRITE_BYTES:
                 raise ValueError(f"Content is larger than {MAX_WRITE_BYTES} bytes.")
-            return self._write_synced_file(pid, root, full, rel.replace(os.sep, "/"), data)
+            before = self._digest(full)
+            result = self._write_synced_file(pid, root, full, rel.replace(os.sep, "/"), data)
+            # Someone else's change that this edit left in place is still unseen.
+            if self._seen.get((pid, rel)) == before:
+                self._seen[pid, rel] = hashlib.sha256(data).hexdigest()
+            return result
+
+    def find_project(self, name: str = "") -> str:
+        return browser.find_project(name, self._allowed_projects())
+
+    def compile_project(self, project_id: str | None = None) -> str:
+        return browser.compile_project(self._resolve_project_id(project_id))

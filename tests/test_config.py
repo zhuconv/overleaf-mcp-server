@@ -58,9 +58,11 @@ class TestConfig(unittest.TestCase):
         self.assertNotIn("olp_test", repr(settings))
         self.assertNotIn("olp_test", str(settings))
 
-    def test_requires_token_and_project_id(self):
-        with patch.dict(os.environ, {}, clear=True), self.assertRaises(ValidationError):
-            Config(_env_file=None)
+    def test_requires_a_token_but_no_default_project(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValidationError):
+                Config(_env_file=None)
+            self.assertEqual(Config(_env_file=None, OVERLEAF_TOKEN="olp_test").PROJECT_ID, "")
 
 
 if __name__ == "__main__":

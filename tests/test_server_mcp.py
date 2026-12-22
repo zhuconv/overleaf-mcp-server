@@ -74,7 +74,15 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
         tool_names = [tool.name for tool in tools]
         self.assertEqual(
             tool_names,
-            ["list_files", "read_file", "write_file", "edit_file", "sync_project"],
+            [
+                "list_files",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "sync_project",
+                "find_project",
+                "compile_project",
+            ],
         )
 
         annotations = {tool.name: tool.annotations for tool in tools}
@@ -118,19 +126,19 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
             get_client.return_value.list_files.return_value = ["main.tex"]
             result = await mcp.call_tool("list_files", {"project_id": "abc123"})
 
-        content, structured = result
+        content = result  # and no structured copy: see server.tool
         payload = json.loads(cast(list[TextContent], content)[0].text)
         self.assertEqual(payload, ["main.tex"])
-        self.assertEqual(structured, {"result": '[\n  "main.tex"\n]'})
 
     async def test_call_sync_project(self):
         with patch("overleaf_mcp.server.get_client") as get_client:
             get_client.return_value.ensure_repo.return_value = "/tmp/overleaf_repos/abc123"
             result = await mcp.call_tool("sync_project", {"project_id": "abc123"})
 
-        content, structured = result
-        self.assertIn("Synchronized Overleaf project", cast(list[TextContent], content)[0].text)
-        self.assertEqual(structured, {"result": "Synchronized Overleaf project"})
+        content = result  # and no structured copy: see server.tool
+        self.assertIn(
+            "project at: /tmp/overleaf_repos/abc123", cast(list[TextContent], content)[0].text
+        )
 
     async def test_call_read_file(self):
         with patch("overleaf_mcp.server.get_client") as get_client:
@@ -139,9 +147,8 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                 "read_file", {"file_path": "main.tex", "project_id": "abc123"}
             )
 
-        content, structured = result
+        content = result  # and no structured copy: see server.tool
         self.assertEqual(cast(list[TextContent], content)[0].text, "file content")
-        self.assertEqual(structured, {"result": "file content"})
 
     async def test_read_file_rejects_invalid_ranges_at_tool_boundary(self):
         invalid_ranges = [
@@ -162,9 +169,8 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                 {"file_path": "main.tex", "content": "hello", "project_id": "abc123"},
             )
 
-        content, structured = result
+        content = result  # and no structured copy: see server.tool
         self.assertIn("pushed to Overleaf", cast(list[TextContent], content)[0].text)
-        self.assertEqual(structured, {"result": mock_result})
 
     async def test_call_edit_file(self):
         with patch("overleaf_mcp.server.get_client") as get_client:
@@ -179,9 +185,8 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                 },
             )
 
-        content, structured = result
+        content = result  # and no structured copy: see server.tool
         self.assertEqual(cast(list[TextContent], content)[0].text, "Updated 'main.tex'")
-        self.assertEqual(structured, {"result": "Updated 'main.tex'"})
 
     async def test_call_unknown_tool_raises(self):
         with self.assertRaises(ToolError):

@@ -7,7 +7,7 @@ from multiprocessing import Event, Process
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
-from unittest.mock import Mock, mock_open, patch
+from unittest.mock import Mock, patch
 
 import git
 from filelock import FileLock
@@ -59,12 +59,15 @@ class TestOverleafClient(unittest.TestCase):
         ):
             self.client._resolve_project_id(PROJECT_ID)
 
-    def test_default_allowlist_accepts_only_configured_project(self):
-        other_project = "b" * 24
+    def test_any_project_is_allowed_without_an_allowlist(self):
         with patch.object(config, "OVERLEAF_ALLOWED_PROJECTS", ""):
-            self.assertEqual(self.client._resolve_project_id(PROJECT_ID), PROJECT_ID)
-            with self.assertRaisesRegex(ValueError, "not in the allowed project list"):
-                self.client._resolve_project_id(other_project)
+            self.assertEqual(self.client._resolve_project_id(None), PROJECT_ID)
+            self.assertEqual(self.client._resolve_project_id("b" * 24), "b" * 24)
+
+    def test_project_id_is_required_without_a_default(self):
+        client = OverleafClient(repo_dir=self._repo_dir.name, token="t", default_project_id="")
+        with self.assertRaisesRegex(ValueError, "find_project looks it up"):
+            client._resolve_project_id(None)
 
     @patch("overleaf_mcp.client.shutil.which", return_value=None)
     def test_requires_git_executable(self, _mock_which):
@@ -140,31 +143,18 @@ class TestOverleafClient(unittest.TestCase):
 
         self.assertEqual(files, [".hidden/secret.tex", "visible/.secret.tex", "visible/file.tex"])
 
-    @patch("overleaf_mcp.client.os.path.getsize", return_value=0)
-    @patch("overleaf_mcp.client.os.path.isfile", return_value=True)
-    @patch("overleaf_mcp.client.open", new_callable=mock_open, read_data="test content")
-    def test_read_file(self, _mock_open_file, _mock_isfile, _mock_getsize):
-        with patch.object(
-            self.client,
-            "_sync_unlocked",
-            return_value="/tmp/overleaf_repos/project1",
-        ):
-            content = self.client.read_file("main.tex", PROJECT_ID)
+    def test_read_file(self):
+        with TemporaryDirectory() as root:
+            Path(root, "main.tex").write_text("test content", encoding="utf-8")
+            with patch.object(self.client, "_sync_unlocked", return_value=root):
+                content = self.client.read_file("main.tex", PROJECT_ID)
         self.assertEqual(content, "test content")
 
-    @patch("overleaf_mcp.client.os.path.isfile", return_value=True)
-    @patch(
-        "overleaf_mcp.client.open",
-        new_callable=mock_open,
-        read_data="zero\none\ntwo\nthree\n",
-    )
-    def test_read_file_supports_line_offset_and_limit(self, _mock_open_file, _mock_isfile):
-        with patch.object(
-            self.client,
-            "_sync_unlocked",
-            return_value="/tmp/overleaf_repos/project1",
-        ):
-            content = self.client.read_file("main.tex", PROJECT_ID, offset=1, limit=2)
+    def test_read_file_supports_line_offset_and_limit(self):
+        with TemporaryDirectory() as root:
+            Path(root, "main.tex").write_text("zero\none\ntwo\nthree\n", encoding="utf-8")
+            with patch.object(self.client, "_sync_unlocked", return_value=root):
+                content = self.client.read_file("main.tex", PROJECT_ID, offset=1, limit=2)
         self.assertEqual(content, "one\ntwo\n")
 
     def test_read_file_rejects_invalid_limits(self):
@@ -195,6 +185,7 @@ class TestOverleafClient(unittest.TestCase):
                 write_mock.assert_called_once()
 
     def test_write_file_rejects_binary_existing_file(self):
+        self.enterContext(patch.object(self.client, "_refuse_unseen_change"))
         with TemporaryDirectory() as directory:
             png = base64.b64decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
@@ -270,7 +261,7 @@ class TestOverleafClient(unittest.TestCase):
             result = self.client.write_file("main.tex", "hello", PROJECT_ID)
 
         self.assertIn("pushed to Overleaf", result)
-        mock_repo.git.add.assert_called_once_with("--", "main.tex")
+        mock_repo.git.add.assert_called_once_with("--force", "--", "main.tex")
         mock_repo.git.commit.assert_called_once()
         mock_repo.git.push.assert_called_once_with(
             "origin", "HEAD:refs/heads/main", kill_after_timeout=GIT_NET_TIMEOUT
@@ -304,7 +295,7 @@ class TestOverleafClient(unittest.TestCase):
         self.assertNotIn(base64.b64encode(f"git:{token}".encode()).decode(), result)
         mock_repo.git.reset.assert_not_called()
 
-    def test_push_error_with_unknown_result_does_not_reset(self):
+    def test_push_error_with_unknown_result_takes_the_commit_back(self):
         mock_repo = Mock()
         mock_repo.git.custom_environment.return_value = nullcontext()
         mock_repo.git.status.return_value = " M main.tex"
@@ -319,7 +310,7 @@ class TestOverleafClient(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "Push result unknown"),
         ):
             self.client.write_file("main.tex", "hello", PROJECT_ID)
-        mock_repo.git.reset.assert_not_called()
+        mock_repo.git.reset.assert_called_once_with("--keep", "a" * 40)
 
     def test_rejected_push_discards_local_commit(self):
         mock_repo = Mock()
@@ -338,7 +329,7 @@ class TestOverleafClient(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "Push rejected"),
         ):
             self.client.write_file("main.tex", "hello", PROJECT_ID)
-        mock_repo.git.reset.assert_called_once_with("--hard", "origin/main")
+        mock_repo.git.reset.assert_called_once_with("--keep", "a" * 40)
 
     def test_rejected_push_against_bare_repo_resets_to_remote(self):
         with TemporaryDirectory() as directory:
@@ -364,7 +355,7 @@ class TestOverleafClient(unittest.TestCase):
                 default_project_id=PROJECT_ID,
                 remote_base=remote_root.as_uri(),
             )
-            client.ensure_repo()
+            client.read_file("main.tex")
 
             other_path = root / "other"
             other = git.Repo.clone_from(remote_path.as_uri(), other_path, branch="main")
@@ -391,16 +382,19 @@ class TestOverleafClient(unittest.TestCase):
 
             self.assertEqual(client.read_file("main.tex", PROJECT_ID), "remote change\n")
 
-    def test_corrupt_cache_is_recloned(self):
+    def test_broken_clone_is_set_aside_and_recloned(self):
         with TemporaryDirectory() as directory:
             client = self._create_bare_client(Path(directory), "token-for-test")
-            cache_path = Path(client._project_path(PROJECT_ID))
-            OverleafClient._remove_cache(str(cache_path / ".git"))
-            (cache_path / ".git").mkdir()
+            clone = Path(client._project_path(PROJECT_ID))
+            OverleafClient._remove_cache(str(clone / ".git"))
+            (clone / ".git").mkdir()
+            (clone / "figure.pdf").write_bytes(b"not pushed yet")
 
             client.ensure_repo(PROJECT_ID)
 
             self.assertEqual(client.read_file("main.tex", PROJECT_ID), "initial\n")
+            (aside,) = clone.parent.glob(f"{PROJECT_ID}.broken-*")
+            self.assertEqual((aside / "figure.pdf").read_bytes(), b"not pushed yet")
 
     def test_remove_cache_deletes_readonly_files(self):
         with TemporaryDirectory() as directory:
@@ -415,24 +409,6 @@ class TestOverleafClient(unittest.TestCase):
             OverleafClient._remove_cache(str(target))
 
             self.assertFalse(target.exists())
-
-    def test_corrupt_cache_recovery_does_not_recurse_infinitely(self):
-        with TemporaryDirectory() as directory:
-            client = OverleafClient(
-                repo_dir=directory,
-                token="token-for-test",
-                default_project_id=PROJECT_ID,
-            )
-            cache_path = Path(client._project_path(PROJECT_ID))
-            (cache_path / ".git").mkdir(parents=True)
-
-            with (
-                patch.object(client, "_remove_cache") as mock_remove,
-                self.assertRaisesRegex(RuntimeError, "Failed to recover"),
-            ):
-                client.ensure_repo(PROJECT_ID)
-
-            mock_remove.assert_called_once_with(str(cache_path))
 
     def test_failed_push_forces_next_read_to_sync_remote(self):
         token = "token-for-test"
@@ -475,8 +451,9 @@ class TestOverleafClient(unittest.TestCase):
             token=token,
             default_project_id=PROJECT_ID,
             remote_base=remote_root.as_uri(),
+            sync_ttl=0,
         )
-        client.ensure_repo()
+        client.read_file("main.tex")
         return client
 
     def test_landed_push_is_confirmed_against_bare_repo(self):
