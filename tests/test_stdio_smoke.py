@@ -1,48 +1,33 @@
-import json
-import os
-import subprocess
+import asyncio
 import sys
 import unittest
 
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
-class TestStdioSmoke(unittest.TestCase):
-    def test_tools_list_over_stdio(self):
-        messages = [
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "smoke-test", "version": "0.1"},
-                },
-            },
-            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        ]
-        environment = os.environ.copy()
-        environment.update(
-            {
+
+class TestStdioSmoke(unittest.IsolatedAsyncioTestCase):
+    async def test_tools_list_over_stdio(self):
+        # A real client: it keeps the server's input open until the answer is there. When the input
+        # ends, the server drops any answer it hasn't sent yet.
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "overleaf_mcp.server"],
+            env={
                 "OVERLEAF_TOKEN": "smoke-test-token",
                 "PROJECT_ID": "0123456789abcdef01234567",
-            }
+            },
         )
-        completed = subprocess.run(
-            [sys.executable, "-m", "overleaf_mcp.server"],
-            input="\n".join(json.dumps(message) for message in messages) + "\n",
-            text=True,
-            capture_output=True,
-            env=environment,
-            check=True,
-            timeout=10,
-        )
+        async with (
+            asyncio.timeout(30),
+            stdio_client(server) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            tools = (await session.list_tools()).tools
 
-        responses = [json.loads(line) for line in completed.stdout.splitlines()]
-        tools_response = next(response for response in responses if response.get("id") == 2)
-        tool_names = {tool["name"] for tool in tools_response["result"]["tools"]}
         self.assertEqual(
-            tool_names,
+            {tool.name for tool in tools},
             {
                 "list_files",
                 "read_file",
